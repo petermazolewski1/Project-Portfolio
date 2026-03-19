@@ -1,0 +1,282 @@
+---
+title: "Ridge Regression Dashboard"
+format:
+  dashboard:
+    orientation: columns
+    theme: cosmo
+    embed-resources: true
+jupyter: python3
+---
+```{python}
+#| label: setup
+#| echo: false
+#| include: false
+#| message: false
+#| warning: false
+
+import pandas as pd
+import numpy as np
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer, make_column_selector
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, PolynomialFeatures
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GridSearchCV, train_test_split
+from plotnine import ggplot, aes, geom_point, geom_histogram, geom_bar, geom_abline, geom_hline, labs, theme_bw, coord_flip
+
+
+# Load and prepare data just like in your analysis file
+df = pd.read_csv("RegressionData/train_new.csv")
+
+df["Lot Frontage"] = df.groupby("Neighborhood")["Lot Frontage"].transform(
+    lambda x: x.fillna(x.median())
+)
+
+df = df.dropna(subset=["Lot Frontage", "Electrical"])
+df.info()
+
+df_interactions = df.copy()
+df_interactions["GrLivArea_Qual"] = df_interactions["Gr Liv Area"] * df_interactions["Overall Qual"]
+df_interactions["Rms_Qual"] = df_interactions["TotRms AbvGrd"] * df_interactions["Overall Qual"]
+df_interactions["Age"] = df_interactions["Yr Sold"] - df_interactions["Year Built"]
+df_interactions["Age_Qual"] = df_interactions["Age"] * df_interactions["Overall Qual"]
+
+X = df_interactions.drop(["PID", "SalePrice"], axis=1)
+y = np.log(df_interactions["SalePrice"])
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+
+numeric_features = make_column_selector(dtype_include=np.number)
+categorical_features = make_column_selector(dtype_include=object)
+
+numeric_pipeline = Pipeline([
+    ("poly", PolynomialFeatures(degree=2, include_bias=False)),
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline([
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
+
+ct2 = ColumnTransformer([
+    ("num", numeric_pipeline, numeric_features),
+    ("cat", categorical_pipeline, categorical_features)
+])
+
+ridge_model = Ridge(random_state=42)
+
+pipe2 = Pipeline([
+    ("preprocess", ct2),
+    ("model", ridge_model)
+])
+
+param_grid = {"model__alpha": np.logspace(0, 2, 30)}
+
+gscv2 = GridSearchCV(
+    pipe2,
+    param_grid,
+    scoring="neg_root_mean_squared_error",
+    cv=5
+)
+
+gscv2.fit(X_train, y_train)
+best_ridge_poly = gscv2.best_estimator_
+
+# Precompute some metrics for later
+from sklearn.metrics import mean_squared_error, r2_score
+
+y_pred_log = best_ridge_poly.predict(X_test)
+rmse_log = np.sqrt(mean_squared_error(y_test, y_pred_log))
+r2 = r2_score(y_test, y_pred_log)
+
+```
+
+
+## Left {width=25%}
+
+::: {.card}
+```{python}
+#| label: metrics-table
+#| echo: false
+
+import pandas as pd
+import numpy as np
+
+best_alpha = gscv2.best_params_["model__alpha"]
+n_rows, n_cols = X.shape
+
+metrics_df = pd.DataFrame({
+    "Metric": [
+        "RMSE (log scale)",
+        "R-squared",
+        "Best alpha (Ridge)",
+        "Number of observations",
+        "Number of features (after interactions)"
+    ],
+    "Value": [
+        round(rmse_log, 4),
+        round(r2, 4),
+        round(best_alpha, 4),
+        n_rows,
+        n_cols
+    ]
+})
+
+metrics_df
+```
+<div style="font-size: 0.85rem;">
+* The model achieved low RMSE for kaggle and test data
+* The R squared of 0.866 shows high explanatory power
+</div>
+:::
+
+::: {.card}
+```{python}
+#| label: coef-table
+#| echo: false
+
+# Small table of top coefficients (reuses the same logic as the plot)
+preprocess = best_ridge_poly.named_steps["preprocess"]
+feature_names = preprocess.get_feature_names_out()
+coefs = best_ridge_poly.named_steps["model"].coef_
+
+coef_df = pd.DataFrame({
+    "feature": feature_names,
+    "coef": coefs,
+    "abs_coef": np.abs(coefs)
+}).sort_values("abs_coef", ascending=False)
+
+coef_df.head(10)
+```
+<div style="font-size: 0.85rem;">
+* We can see in this dataframe the largest Beta's for the model in log scale with Crawford neighborhood being the most impactful.
+</div>
+:::
+
+## Right {width=75%}
+
+::: {layout-ncol=2}
+
+::: {.card}
+```{python}
+#| label: residuals-vs-pred
+#| echo: false
+
+from plotnine import *
+
+y_pred_log = best_ridge_poly.predict(X)
+residuals = y - y_pred_log
+
+res_df = pd.DataFrame({
+    "predicted_log": y_pred_log,
+    "residual": residuals
+})
+
+p = (
+    ggplot(res_df, aes("predicted_log", "residual", color="residual"))
+    + geom_point(alpha=0.6)
+    + geom_hline(yintercept=0, linetype="dashed")
+    + scale_color_cmap("viridis")   # clean color palette
+    + labs(x="Predicted log(SalePrice)", y="Residual")
+    + theme_bw()
+)
+
+
+p
+```
+<div style="font-size: 0.85rem;">
+* Our residual plot shows points are centered around 0 across the prediction range indicating homoscedasticity.
+</div>
+:::
+
+::: {.card}
+```{python}
+#| label: residuals-hist
+#| echo: false
+
+hist_df = pd.DataFrame({"residual": residuals})
+
+p = (
+    ggplot(hist_df, aes("residual"))
+    + geom_histogram(fill="#4C78A8", color="white", bins=30)
+    + labs(x="Residual", y="Count")
+    + theme_bw()
+)
+
+
+p
+```
+<div style="font-size: 0.85rem;">
+* This plots shows the distribution of residuals and is approximately normal. 
+</div>
+:::
+
+::: {.card}
+```{python}
+#| label: actual-vs-pred
+#| echo: false
+
+ap_df = pd.DataFrame({
+    "actual_log": y,
+    "predicted_log": y_pred_log
+})
+
+ap_df["abs_error"] = abs(y - y_pred_log)
+
+p = (
+    ggplot(ap_df, aes("actual_log", "predicted_log", color="abs_error"))
+    + geom_point(alpha=0.6)
+    + geom_abline(linetype="dashed")
+    + scale_color_cmap("viridis")
+    + labs(x="Actual log(SalePrice)", y="Predicted log(SalePrice)")
+    + theme_bw()
+)
+
+
+p
+```
+<div style="font-size: 0.85rem;">
+* The lowest house prices may be slightly underpredicted, however the rest are evenly distributed around the 1 to 1 line.
+</div>
+:::
+
+::: {.card}
+```{python}
+#| label: top-coefs-plot
+#| echo: false
+
+preprocess = best_ridge_poly.named_steps["preprocess"]
+feature_names = preprocess.get_feature_names_out()
+coefs = best_ridge_poly.named_steps["model"].coef_
+
+coef_df = pd.DataFrame({
+    "feature": feature_names,
+    "coef": coefs,
+    "abs_coef": np.abs(coefs),
+    "sign": np.where(coefs >= 0, "Positive", "Negative")
+}).sort_values("abs_coef", ascending=False).head(15)
+
+# Map sign to colors
+p = (
+    ggplot(coef_df, aes(x="feature", y="abs_coef", fill="sign"))
+    + geom_bar(stat="identity")
+    + coord_flip()
+    + scale_fill_manual(
+        values={"Positive": "#4C78A8",  # blue
+                "Negative": "#E45756"}  # red
+    )
+    + labs(
+        x="Feature",
+        y="Absolute coefficient",
+        fill="Sign"
+    )
+    + theme_bw()
+)
+
+p
+```
+<div style="font-size: 0.85rem;">
+* The highest coefficient is the crawford neighborhood with a strong positive correlation. Close behind, the Functional categorical variable has high positive correlation and the neighborhood "IDOTRR" has high negative correlation.
+</div>
+:::

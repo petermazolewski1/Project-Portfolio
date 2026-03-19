@@ -1,0 +1,384 @@
+---
+title: "Classification Dashboard – Elastic Net Logistic Regression"
+format:
+  dashboard:
+    orientation: columns
+    theme: cosmo
+    embed-resources: true
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+#| echo: false
+#| include: false
+#| message: false
+#| warning: false
+
+import pandas as pd
+import numpy as np
+
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer, make_column_selector
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    precision_recall_fscore_support,
+    classification_report,
+    roc_auc_score
+)
+from sklearn.preprocessing import label_binarize
+from sklearn.base import clone
+
+from plotnine import (
+    ggplot, aes, geom_tile, geom_text, geom_bar, labs, theme_bw,
+    scale_fill_gradient, facet_wrap, coord_flip, theme, element_text
+)
+
+# ------------------
+# 1. Load & prepare data
+# ------------------
+
+df = pd.read_csv("ClassificationData/CAH-201803-train.csv")
+
+keep_cols = [
+    "Q1", "Q2", "Q4", "Q5", "Q6",
+    "Q10", "Q11", "Q15", "Q16", "Q18"
+]
+
+X = df[keep_cols]
+y = df["political_affiliation"]
+
+# Train/test split (for dashboard metrics)
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+# ------------------
+# 2. Preprocessing
+# ------------------
+
+numeric_features = make_column_selector(dtype_include=np.number)
+categorical_features = make_column_selector(dtype_include=object)
+
+numeric_pipeline = Pipeline([
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline([
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
+
+ct2 = ColumnTransformer([
+    ("num", numeric_pipeline, numeric_features),
+    ("cat", categorical_pipeline, categorical_features)
+])
+
+# ------------------
+# 3. Elastic Net Logistic Regression (balanced)
+#    (Use the hyperparams from your best Kaggle submission)
+# ------------------
+
+logreg_balanced = LogisticRegression(
+    max_iter=2500,
+    multi_class="ovr",
+    penalty="elasticnet",
+    C=1.0,
+    l1_ratio=0.25,
+    solver="saga",
+    class_weight="balanced"
+)
+
+model_balanced = Pipeline([
+    ("preprocess", ct2),
+    ("logreg", logreg_balanced)
+])
+
+model_balanced.fit(X_train, y_train)
+
+# Predictions for test set
+y_pred = model_balanced.predict(X_test)
+y_proba = model_balanced.predict_proba(X_test)
+
+# Overall metrics
+test_accuracy = accuracy_score(y_test, y_pred)
+
+prec_macro, rec_macro, f1_macro, _ = precision_recall_fscore_support(
+    y_test, y_pred, average="macro"
+)
+
+# Optional: hardcode your Kaggle score for the dashboard
+kaggle_score = 0.60843  # update if needed
+
+# Cross-validation score (for context)
+cv_scores = cross_val_score(
+    clone(model_balanced),
+    X, y,
+    cv=5,
+    scoring="accuracy"
+)
+cv_mean = cv_scores.mean()
+
+# ------------------
+# 4. Per-class metrics & confusion matrix
+# ------------------
+
+# Per-class precision/recall/F1 from classification_report
+report_dict = classification_report(y_test, y_pred, output_dict=True)
+classes = sorted(y.unique())
+
+per_class_rows = []
+for cls in classes:
+    stats = report_dict[cls]
+    per_class_rows.append({
+        "class": cls,
+        "precision": stats["precision"],
+        "recall": stats["recall"],
+        "f1": stats["f1-score"],
+        "support": stats["support"]
+    })
+per_class_df = pd.DataFrame(per_class_rows)
+
+# Long format for precision/recall/F1 bar plot
+per_class_long = per_class_df.melt(
+    id_vars=["class", "support"],
+    value_vars=["precision", "recall", "f1"],
+    var_name="metric",
+    value_name="value"
+)
+
+# Confusion matrix
+cm = confusion_matrix(y_test, y_pred, labels=classes)
+cm_df = pd.DataFrame(cm, index=classes, columns=classes).reset_index().melt(
+    id_vars="index", var_name="predicted", value_name="count"
+).rename(columns={"index": "actual"})
+
+# ------------------
+# 5. ROC AUC per class (OvR)
+# ------------------
+
+# Binarize true labels
+y_test_bin = label_binarize(y_test, classes=classes)
+auc_rows = []
+
+for i, cls in enumerate(classes):
+    auc = roc_auc_score(y_test_bin[:, i], y_proba[:, i])
+    auc_rows.append({"class": cls, "auc": auc})
+
+auc_df = pd.DataFrame(auc_rows)
+
+# ------------------
+# 6. Coefficients per class
+# ------------------
+
+# Get feature names from fitted preprocessor
+preprocess_fitted = model_balanced.named_steps["preprocess"]
+feature_names = preprocess_fitted.get_feature_names_out()
+
+logreg = model_balanced.named_steps["logreg"]
+coef_matrix = logreg.coef_  # shape (n_classes, n_features)
+
+coef_rows = []
+for i, cls in enumerate(logreg.classes_):
+    coefs_cls = coef_matrix[i]
+    for feat, coef in zip(feature_names, coefs_cls):
+        coef_rows.append({
+            "class": cls,
+            "feature": feat,
+            "coef": coef,
+            "abs_coef": abs(coef)
+        })
+
+coef_df = pd.DataFrame(coef_rows)
+
+# For table: top coefficients by absolute magnitude across all classes
+top_coef_table = (
+    coef_df.sort_values("abs_coef", ascending=False)
+    .groupby("class")
+    .head(8)
+    .reset_index(drop=True)
+)
+
+# For plot: top coefficients per class
+top_coef_plot_df = top_coef_table.copy()
+
+#roc curve
+from sklearn.metrics import roc_curve, roc_auc_score
+from sklearn.preprocessing import label_binarize
+import pandas as pd
+
+# Binarize true labels for multiclass ROC
+classes = sorted(y_test.unique())
+y_test_bin = label_binarize(y_test, classes=classes)
+
+roc_rows = []
+
+for i, cls in enumerate(classes):
+    fpr, tpr, _ = roc_curve(y_test_bin[:, i], y_proba[:, i])
+    auc = roc_auc_score(y_test_bin[:, i], y_proba[:, i])
+
+    df_temp = pd.DataFrame({
+        "fpr": fpr,
+        "tpr": tpr,
+        "class": cls,
+        "auc": auc
+    })
+    roc_rows.append(df_temp)
+
+roc_df = pd.concat(roc_rows)
+
+```
+
+## Left {width=25%}
+
+::: {.card}
+
+```{python}
+#| label: metrics-table
+
+
+metrics_df = pd.DataFrame({
+"Metric": [
+"Test Accuracy",
+"CV Accuracy (5-fold mean)",
+"Macro Precision",
+"Macro Recall",
+"Macro F1",
+"Kaggle Accuracy"
+],
+"Value": [
+round(test_accuracy, 3),
+round(cv_mean, 3),
+round(prec_macro, 3),
+round(rec_macro, 3),
+round(f1_macro, 3),
+round(kaggle_score, 3)
+]
+})
+
+metrics_df
+```
+<div style="font-size: 0.85rem;">
+* Our model generalizes well to unseen data as shown by high kaggle score.
+</div>
+:::
+
+::: {.card}
+
+```{python}
+#| label: coef-table
+#| echo: false
+
+top_coef_table
+```
+<div style="font-size: 0.85rem;">
+* Political Ideology is the strongest predictor between Democrats and Republicans.
+</div>
+:::
+
+## Right {width=75%}
+
+::: {layout-ncol=2}
+
+::: {.card}
+
+```{python}
+#| label: confusion-matrix-plot
+#| echo: false
+
+p_cm = (
+ggplot(cm_df, aes(x="predicted", y="actual", fill="count"))
++ geom_tile()
++ geom_text(aes(label="count"), size=8)
++ scale_fill_gradient(low="#F1F1F1", high="#4C78A8")
++ labs(x="Predicted", y="Actual")
++ theme_bw()
++ theme(axis_text_x=element_text(rotation=45, hjust=1))
+)
+
+p_cm
+```
+<div style="font-size: 0.85rem;">
+* We accurately predict Democrats and Republicans but the model struggles to identify Independents accurately.
+</div>
+:::
+
+::: {.card}
+
+```{python}
+#| label: per-class-metrics-plot
+#| echo: false
+
+p_metrics = (
+ggplot(per_class_long, aes(x="class", y="value", fill="metric"))
++ geom_bar(stat="identity", position="dodge")
++ labs(x="Class", y="Value")
++ theme_bw()
+)
+
+p_metrics
+```
+<div style="font-size: 0.85rem;">
+* Here we see that model struggles to identify independent voters with weak recall and precision in comparison to the other categories.
+</div>
+:::
+
+::: {.card}
+
+```{python}
+#| label: auc-bar-plot
+#| echo: false
+
+from plotnine import *
+
+p = (
+    ggplot(roc_df, aes(x="fpr", y="tpr", color="class"))
+    + geom_line(size=1)
+    + geom_abline(linetype="dashed")
+    + labs(title="Multiclass ROC Curves", x="False Positive Rate", y="True Positive Rate")
+    + theme_bw()
+)
+
+p
+
+
+
+# p_auc = (
+# ggplot(auc_df, aes(x="class", y="auc"))
+# + geom_bar(stat="identity", fill="#4C78A8")
+# + labs(x="Class", y="ROC AUC")
+# + theme_bw()
+# )
+
+# p_auc
+```
+<div style="font-size: 0.85rem;">
+* We can see the model stays above the "guessing" line for all categories indicating strong generalization.
+</div>
+:::
+
+::: {.card}
+
+```{python}
+#| label: top-coefs-plot
+#| echo: false
+
+p_coefs = (
+ggplot(top_coef_plot_df, aes(x="feature", y="coef", fill="class"))
++ geom_bar(stat="identity")
++ coord_flip()
++ labs(x="Feature", y="Coefficient")
++ theme_bw()
+)
+
+p_coefs
+
+```
+<div style="font-size: 0.85rem;">
+* Political ideology is the biggest driver of predictions. It is followed roughly by race and religious identity.
+</div>
+:::
+

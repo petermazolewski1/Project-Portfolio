@@ -1,0 +1,419 @@
+---
+title: "Classification Take Home Lab"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+jupyter: python3
+---
+
+```{python}
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import StratifiedKFold, GridSearchCV, train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.compose import make_column_selector
+from sklearn.metrics import roc_curve, auc, accuracy_score
+from sklearn.model_selection import cross_validate, cross_val_score
+from sklearn.metrics import roc_auc_score, confusion_matrix, classification_report
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.svm import SVC
+from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis
+from sklearn.model_selection import cross_val_score
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.base import clone
+
+
+df = pd.read_csv("ClassificationData/CAH-201803-train.csv")
+```
+```{python}
+keep_cols = [
+    "Q1", "Q2", "Q4", "Q5", "Q6", 
+    "Q10", "Q11", "Q15", "Q16", "Q18"
+]
+
+
+X = df[keep_cols]
+
+y = df['political_affiliation']
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+```
+
+
+```{python}
+test_df = pd.read_csv("ClassificationData/CAH-201803-test.csv")
+
+X_test_kaggle = test_df[keep_cols]
+
+test_df.info()
+```
+
+```{python}
+print(X_test_kaggle['Q4'].value_counts(normalize=True))
+```
+```{python}
+numeric_features = make_column_selector(dtype_include=np.number)
+categorical_features = make_column_selector(dtype_include=object)
+
+numeric_pipeline = Pipeline([
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline([
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
+
+ct2 = ColumnTransformer([
+    ("num", numeric_pipeline, numeric_features),
+    ("cat", categorical_pipeline, categorical_features)
+])
+```
+
+
+```{python}
+tree_pipe = Pipeline([
+    ("preprocess", ct2),
+    ("tree", DecisionTreeClassifier(random_state=42))
+])
+
+tree_params = {
+    "tree__max_depth": [3, 5, 7, 9, 11, 13, None],
+
+    "tree__min_samples_split": [2, 5, 10, 20, 30, 50],
+
+    "tree__min_samples_leaf": [1, 2, 3, 5, 10],
+
+    "tree__criterion": ["gini", "entropy"],
+
+    "tree__max_features": [None, "sqrt", "log2"]
+}
+
+
+tree_gscv = GridSearchCV(tree_pipe, tree_params, cv=5, scoring="accuracy", n_jobs=-1)
+
+tree_gscv.fit(X_train, y_train)
+
+print("Best Tree params:", tree_gscv.best_params_)
+print("Best CV accuracy for Tree:", tree_gscv.best_score_)
+tree_final = tree_gscv.best_estimator_
+print("Test Accuracy: ", accuracy_score(y_test, tree_final.predict(X_test)))
+
+```
+
+
+```{python}
+log_pipe = Pipeline([
+    ("preprocess", ct2),
+    ("logreg", LogisticRegression(max_iter=2500, multi_class='ovr'))
+])
+
+log_params = {
+    "logreg__penalty": ["l1", "l2", "elasticnet"],
+    "logreg__C": [0.01, 0.1, 1, 10],
+    "logreg__l1_ratio": [0, 0.25, 0.5, 0.75, 1],  # Only used when penalty="elasticnet"
+    "logreg__solver": ["liblinear", "saga"],     # solvers that support l1/elastic
+    "logreg__class_weight": [None, "balanced"]
+}
+
+
+log_gscv = GridSearchCV(
+    log_pipe,
+    log_params,
+    cv=5,
+    scoring="accuracy",
+    n_jobs=-1
+)
+
+log_gscv.fit(X_train, y_train)
+
+print("Best params:", log_gscv.best_params_)
+print("Best CV accuracy:", log_gscv.best_score_)
+
+y_pred_log = log_gscv.predict(X_test)
+print("Test accuracy:", accuracy_score(y_test, y_pred_log))
+
+log_final = log_gscv.best_estimator_
+
+
+```
+
+```{python}
+log_final_full = clone(log_final)
+log_final_full.fit(X, y)
+
+y_test_pred = log_final_full.predict(X_test_kaggle)
+
+submission = pd.DataFrame({
+    "id_num": test_df["id_num"],
+    "political_affiliation_predicted": y_test_pred
+})
+
+submission.to_csv("logreg_classification_submission.csv", index=False)
+```
+
+```{python}
+print(y.value_counts(normalize=True))
+```
+
+```{python}
+model_A = clone(log_final)
+model_A.fit(X, y)
+
+# Predict on Kaggle test set
+y_pred_A = model_A.predict(X_test_kaggle)
+
+submission_A = pd.DataFrame({
+    "id_num": test_df["id_num"],
+    "political_affiliation_predicted": y_pred_A
+})
+
+submission_A.to_csv("submission_elasticnet_none.csv", index=False)
+```
+
+```{python}
+best_params = log_final.named_steps["logreg"].get_params()
+
+best_params["class_weight"] = "balanced"
+
+logreg_balanced = LogisticRegression(
+    max_iter=2500,
+    multi_class='ovr',
+    penalty=best_params["penalty"],
+    C=best_params["C"],
+    l1_ratio=best_params["l1_ratio"],
+    solver=best_params["solver"],
+    class_weight="balanced"
+)
+
+model_B = Pipeline([
+    ("preprocess", ct2),
+    ("logreg", logreg_balanced)
+])
+
+model_B.fit(X, y)
+
+# Predict for Kaggle test set
+y_pred_B = model_B.predict(X_test_kaggle)
+
+submission_B = pd.DataFrame({
+    "id_num": test_df["id_num"],
+    "political_affiliation_predicted": y_pred_B
+})
+
+submission_B.to_csv("submission_elasticnet_balanced2.csv", index=False)
+```
+
+
+```{python}
+test_model_b = clone(model_B)
+
+scores = cross_val_score(
+    test_model_b,     
+    X, y,
+    cv=5,       
+    scoring="accuracy"
+)
+
+test_model_b.fit(X_train, y_train)
+
+y_pred_testmodelb = test_model_b.predict(X_test)
+print("Test accuracy:", accuracy_score(y_test, y_pred_testmodelb))
+
+
+print("Individual fold scores:", scores)
+print("Mean CV score:", scores.mean())
+```
+
+
+```{python}
+svc_pipe = Pipeline([
+    ("preprocess", ct2),
+    ("svc", SVC(kernel="rbf"))
+])
+
+svc_params = {
+    "svc__C": [0.1, 1, 10],
+    "svc__gamma": ["scale", "auto"],
+    "svc__class_weight": [None, "balanced"]
+}
+
+svc_gscv = GridSearchCV(
+    svc_pipe,
+    svc_params,
+    cv=5,
+    scoring="accuracy",
+    n_jobs=-1
+)
+
+svc_gscv.fit(X_train, y_train)
+
+print("Best params:", svc_gscv.best_params_)
+print("Best CV accuracy:", svc_gscv.best_score_)
+
+y_pred_svc = svc_gscv.predict(X_test)
+print("Test accuracy:", accuracy_score(y_test, y_pred_svc))
+
+```
+
+
+```{python}
+#generated by AI just to see ovo results
+from sklearn.multiclass import OneVsOneClassifier
+ovo_pipe = Pipeline([
+    ("preprocess", ct2),
+    ("clf", OneVsOneClassifier(
+        LogisticRegression(
+            max_iter=5000,
+            solver="saga",        # required for elasticnet
+            penalty="elasticnet", # keep elastic net
+            l1_ratio=0.5,         # will be tuned
+            multi_class="ovr"     # fine here, each subproblem is binary
+        )
+    ))
+])
+
+# Hyperparameter grid for the *base* estimator inside OneVsOneClassifier
+ovo_param_grid = {
+    "clf__estimator__C": [0.01, 0.1, 1, 10],
+    "clf__estimator__l1_ratio": [0.0, 0.25, 0.5, 0.75, 1.0],
+    "clf__estimator__class_weight": [None, "balanced"],
+}
+
+ovo_gscv = GridSearchCV(
+    ovo_pipe,
+    ovo_param_grid,
+    cv=5,
+    scoring="accuracy",
+    n_jobs=-1
+)
+
+ovo_gscv.fit(X_train, y_train)
+
+print("Best OvO params:", ovo_gscv.best_params_)
+print("Best OvO CV accuracy:", ovo_gscv.best_score_)
+
+y_pred_ovo = ovo_gscv.predict(X_test)
+print("OvO Test accuracy:", accuracy_score(y_test, y_pred_ovo))
+
+ovo_final = ovo_gscv.best_estimator_
+```
+
+```{python}
+from sklearn.base import clone
+
+# Refit best OvO model on ALL labeled data
+ovo_final_full = clone(ovo_final)
+ovo_final_full.fit(X, y)
+
+y_kaggle_ovo = ovo_final_full.predict(X_test_kaggle)
+
+submission_ovo = pd.DataFrame({
+    "id_num": test_df["id_num"],
+    "political_affiliation_predicted": y_kaggle_ovo
+})
+
+submission_ovo.to_csv("submission_logreg_ovo_elasticnet.csv", index=False)
+
+```
+
+
+```{python}
+df2 = pd.read_csv("ClassificationData/CAH-201803-train.csv")
+X = df2[keep_cols]
+y = df2['political_affiliation']
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+best_params = log_final.named_steps["logreg"].get_params()
+
+best_params["class_weight"] = "balanced"
+
+logreg_balanced = LogisticRegression(
+    max_iter=2500,
+    multi_class='ovr',
+    penalty=best_params["penalty"],
+    C=best_params["C"],
+    l1_ratio=best_params["l1_ratio"],
+    solver=best_params["solver"],
+    class_weight="balanced"
+)
+
+model_B = Pipeline([
+    ("preprocess", ct2),
+    ("logreg", logreg_balanced)
+])
+
+model_B.fit(X, y)
+
+# Predict for Kaggle test set
+y_pred_B = model_B.predict(X_test_kaggle)
+
+submission_B = pd.DataFrame({
+    "id_num": test_df["id_num"],
+    "political_affiliation_predicted": y_pred_B
+})
+
+test_model_b = clone(model_B)
+
+scores = cross_val_score(
+    test_model_b,     
+    X, y,
+    cv=5,       
+    scoring="accuracy"
+)
+
+test_model_b.fit(X_train, y_train)
+
+y_pred_testmodelb = test_model_b.predict(X_test)
+print("Test accuracy:", accuracy_score(y_test, y_pred_testmodelb))
+
+
+print("Individual fold scores:", scores)
+print("Mean CV score:", scores.mean())
+# submission_B.to_csv("submission_elasticnet_balanced2.csv", index=False)
+```
+
+
+```{python}
+#generated by ai to see KNN results
+knn_pipe = Pipeline([
+    ("preprocess", ct2),
+    ("knn", KNeighborsClassifier())
+])
+
+# Hyperparameter grid
+knn_params = {
+    "knn__n_neighbors": [3, 5, 7, 9, 11, 15, 21],
+    "knn__weights": ["uniform", "distance"],
+    "knn__p": [1, 2]   # 1 = Manhattan, 2 = Euclidean
+}
+
+knn_gscv = GridSearchCV(
+    knn_pipe,
+    knn_params,
+    cv=5,
+    scoring="accuracy",
+    n_jobs=-1
+)
+
+knn_gscv.fit(X_train, y_train)
+
+print("Best KNN params:", knn_gscv.best_params_)
+print("Best KNN CV accuracy:", knn_gscv.best_score_)
+
+y_pred_knn = knn_gscv.predict(X_test)
+print("KNN Test accuracy:", accuracy_score(y_test, y_pred_knn))
+
+knn_final = knn_gscv.best_estimator_
+```

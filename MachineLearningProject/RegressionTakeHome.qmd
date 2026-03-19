@@ -1,0 +1,257 @@
+---
+title: "Regression Take Home Lab"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+jupyter: python3
+---
+
+```{python}
+import pandas as pd
+import numpy as np
+from sklearn.pipeline import Pipeline
+from sklearn.compose import make_column_selector, ColumnTransformer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, PolynomialFeatures
+from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import mean_squared_error, r2_score
+```
+
+```{python}
+df = pd.read_csv("RegressionData/train_new.csv")
+
+#fill in missing lot values using median of neighborhood
+df["Lot Frontage"] = df.groupby("Neighborhood")["Lot Frontage"].transform(
+    lambda x: x.fillna(x.median())
+)
+
+df = df.dropna(subset=["Lot Frontage", "Electrical"])
+df.info()
+
+```
+
+```{python}
+#test data
+df_test = pd.read_csv("RegressionData/test_new.csv")
+df_test.isna().sum()
+```
+
+```{python}
+X = df.drop(["PID", 'SalePrice'], axis = 1)
+y = np.log(df["SalePrice"])
+
+#random state for reproducibility
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+#drop first dummy variable to avoid the dummy variable trap
+ct = ColumnTransformer(
+  [
+    ("dummify",
+    OneHotEncoder(sparse_output = False, handle_unknown='ignore'),
+    make_column_selector(dtype_include=object)),
+    ("standardize",
+    StandardScaler(),
+    make_column_selector(dtype_include=np.number))
+  ],
+  remainder = "drop"
+)
+```
+
+```{python}
+lr_pipeline_1 = Pipeline(
+  [("preprocessing", ct),
+  ("linear_regression", LinearRegression())]
+)
+
+lr_pipeline_1.fit(X_train, y_train)
+
+y_pred_train = lr_pipeline_1.predict(X_train)
+rmse_train = np.sqrt(mean_squared_error(y_train, y_pred_train))
+
+print(rmse_train)
+
+y_pred_test = lr_pipeline_1.predict(X_test)
+rmse_test = np.sqrt(mean_squared_error(y_test, y_pred_test))
+
+print(rmse_test)
+
+```
+
+Ridge
+```{python}
+ridge_pipeline = Pipeline(
+  [("preprocessing", ct),
+  ("ridge_regression", Ridge(alpha = 1))]
+)
+
+param_grid = {"ridge_regression__alpha": [0.001, 0.01, 0.1, 1, 10, 100, 1000]}
+gscv = GridSearchCV(ridge_pipeline, param_grid, cv=5, scoring="neg_root_mean_squared_error")
+
+gscv_fitted = gscv.fit(X, y)
+
+print(gscv_fitted.cv_results_["mean_test_score"])
+print(gscv_fitted.best_params_)
+best_ridge = gscv.best_estimator_
+
+```
+
+```{python}
+y_pred_test = best_ridge.predict(X_test)
+rmse_test = np.sqrt(mean_squared_error(y_test, y_pred_test))
+print("Test RMSE:", rmse_test)
+```
+
+Lasso
+```{python}
+ lasso_pipeline = Pipeline(
+  [("preprocessing", ct),
+  ("lasso_regression", Lasso(alpha = 1))]
+)
+
+param_grid2 = {"lasso_regression__alpha": np.logspace(-6, -3, 10)
+}
+gscv = GridSearchCV(lasso_pipeline, param_grid2, cv=5, scoring="neg_root_mean_squared_error")
+
+gscv_fitted = gscv.fit(X, y)
+
+print(gscv_fitted.cv_results_["mean_test_score"])
+print(gscv_fitted.best_params_)
+best_lasso = gscv.best_estimator_
+```
+
+Elastic Net
+```{python}
+elastic_pipeline = Pipeline(
+  [("preprocessing", ct),
+  ("elastic_regression", ElasticNet(alpha = .1, l1_ratio= .75))]
+)
+param_grid2 = {"elastic_regression__alpha": [0.001, 0.01, 0.1, 1, 10],
+              "elastic_regression__l1_ratio": [0.1, 0.25, 0.5, 0.75, 0.9]
+               }
+gscv = GridSearchCV(elastic_pipeline, param_grid2, cv=5, scoring="neg_root_mean_squared_error")
+
+gscv_fitted = gscv.fit(X, y)
+
+gscv_fitted.cv_results_["mean_test_score"]
+```
+
+Ridge Wins!
+```{python}
+best_ridge.fit(X, y)
+
+X_kaggle = df_test.drop(["PID"], axis=1)
+
+y_pred_log = best_ridge.predict(X_kaggle)
+y_pred = np.exp(y_pred_log)
+
+submission = pd.DataFrame({
+    "PID": df_test["PID"],
+    "SalePrice": y_pred
+})
+
+submission
+
+submission.to_csv("ridge_submission.csv", index=False)
+
+```
+
+Trying Lasso submission as well...
+
+```{python}
+best_lasso.fit(X, y)
+y_pred_log = best_lasso.predict(X_kaggle)
+y_pred = np.exp(y_pred_log)
+
+submission_lasso = pd.DataFrame({
+    "PID": df_test["PID"],
+    "SalePrice": y_pred
+})
+
+submission_lasso.to_csv("lasso_submission.csv", index=False)
+
+```
+
+Refining Ridge for last submission...
+
+```{python}
+
+df_interactions = df.copy()
+
+df_interactions["GrLivArea_Qual"] = df_interactions["Gr Liv Area"] * df_interactions["Overall Qual"]
+
+df_interactions["Rms_Qual"] = df_interactions["TotRms AbvGrd"] * df_interactions["Overall Qual"]
+
+df_interactions["Age"] = df_interactions["Yr Sold"] - df_interactions["Year Built"]
+
+df_interactions["Age_Qual"] = df_interactions["Age"] * df_interactions["Overall Qual"]
+
+X = df_interactions.drop(["PID", 'SalePrice'], axis = 1)
+y = np.log(df_interactions["SalePrice"])
+
+
+numeric_features = make_column_selector(dtype_include=np.number)
+categorical_features = make_column_selector(dtype_include=object)
+
+numeric_pipeline = Pipeline([
+    ("poly", PolynomialFeatures(degree=2, include_bias=False)),
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline([
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
+
+ct2 = ColumnTransformer([
+    ("num", numeric_pipeline, numeric_features),
+    ("cat", categorical_pipeline, categorical_features)
+])
+
+ridge_model = Ridge()
+
+pipe2 = Pipeline([
+    ("preprocess", ct2),
+    ("model", ridge_model)
+])
+
+param_grid = {
+    "model__alpha": np.logspace(0, 2, 30)  # 1 through 100
+}
+
+gscv2 = GridSearchCV(pipe2, param_grid, scoring="neg_root_mean_squared_error", cv=5)
+gscv2.fit(X, y)
+
+print(gscv2.cv_results_["mean_test_score"])
+
+```
+
+```{python}
+gscv2.best_params_
+best_ridge_poly = gscv2.best_estimator_
+
+best_ridge_poly.fit(X, y)
+
+df_test_interactions = df_test.copy()
+
+df_test_interactions["GrLivArea_Qual"] = df_test_interactions["Gr Liv Area"] * df_test_interactions["Overall Qual"]
+df_test_interactions["Rms_Qual"] = df_test_interactions["TotRms AbvGrd"] * df_test_interactions["Overall Qual"]
+df_test_interactions["Age"] = df_test_interactions["Yr Sold"] - df_test_interactions["Year Built"]
+df_test_interactions["Age_Qual"] = df_test_interactions["Age"] * df_test_interactions["Overall Qual"]
+
+X_kaggle = df_test_interactions.drop(["PID"], axis=1)
+
+y_pred_log = best_ridge_poly.predict(X_kaggle)
+y_pred = np.exp(y_pred_log)
+
+submission = pd.DataFrame({
+    "PID": df_test_interactions["PID"],
+    "SalePrice": y_pred
+})
+
+submission.to_csv("ridge_poly_submission.csv", index=False)
+
+```
+
+
