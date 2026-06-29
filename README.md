@@ -10,4 +10,5 @@ This repository contains multiple small-to-medium projects. Each project folder 
 - [`InventoryAllocationEUVProject`](./InventoryAllocationEUVProject/) - SAP CSV + BOM-driven inventory bin allocation automation.
 - [`MachineLearningProject`](./MachineLearningProject/) - Classification and regression ML dashboards with Kaggle submission artifacts.
 - [`StaleOrderReportEUVProject`](./StaleOrderReportEUVProject/) - Generates supplier Excel reports for stale/past-due shipments from SAP CSV exports.
+- [`RecCenterProject`](./RecCenterProject/) - Cal Poly Rec Center usage prediction (regression + classification) from Occuspace occupancy data, with a Streamlit gym planner dashboard.
 
